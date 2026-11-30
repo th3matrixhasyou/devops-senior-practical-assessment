@@ -1,33 +1,133 @@
 #!/usr/bin/env bash
-# Останавливать скрипт при любой ошибке, обращении к пустой переменной или ошибке в пайплайне
+# Останавливать скрипт при любой ошибке, обращении к неинициализированной
+# переменной или ошибке в любой части пайплайна
 
 set -euo pipefail
 
-# Подключение к системному libvirt и каталог для образов/дисков ВМ
-
+# Подключение к системному libvirt и каталог для базового образа, дисков и seed-образов
 URI="qemu:///system"
 POOL="/var/lib/libvirt/images"
 
-# Путь к базовому cloud-образу Ubuntu 22.04 (Jammy) и чтение публичного SSH-ключа
-
+# Базовый cloud-образ Ubuntu 22.04 LTS (Jammy) и URL для скачивания
 IMG="$POOL/jammy-server-cloudimg-amd64.img"
-KEY="$(cat "$HOME/.ssh/id_rsa.pub")"
+IMG_URL="https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img"
+
+# Проверяем наличие обязательных утилит для работы с libvirt, образами и cloud-init
+for cmd in virsh qemu-img cloud-localds virt-install curl; do
+  command -v "$cmd" >/dev/null 2>&1 || {
+    echo "Ошибка: не найдена утилита '$cmd'" >&2
+    exit 1
+  }
+done
+
+# Выбор публичного SSH-ключа:
+# 1) Если задана переменная окружения SSH_PUB_KEY — берём её без вопросов.
+# 2) Иначе сканируем ~/.ssh/*.pub и предлагаем выбрать нужный ключ или ввести путь вручную.
+select_ssh_pub_key() {
+  if [[ -n "${SSH_PUB_KEY:-}" ]]; then
+    if [[ ! -f "$SSH_PUB_KEY" ]]; then
+      echo "Ошибка: указанный в SSH_PUB_KEY файл не найден: $SSH_PUB_KEY" >&2
+      return 1
+    fi
+    printf '%s\n' "$SSH_PUB_KEY"
+    return 0
+  fi
+
+  local ssh_dir="$HOME/.ssh"
+  local pub_keys=()
+
+  if [[ -d "$ssh_dir" ]]; then
+    # Сохраняем текущее состояние nullglob и включаем его, чтобы при отсутствии *.pub
+    # массив оставался пустым вместо строки с шаблоном
+    local old_nullglob
+    old_nullglob="$(shopt -p nullglob || true)"
+    shopt -s nullglob
+    pub_keys=("$ssh_dir"/*.pub)
+    eval "$old_nullglob"
+  fi
+
+  # Если в ~/.ssh нет ни одного *.pub файла — запрашиваем путь вручную
+  if [[ "${#pub_keys[@]}" -eq 0 ]]; then
+    echo "В каталоге $ssh_dir не найдено ни одного публичного ключа (*.pub)." >&2
+    read -r -p "Введите путь к публичному ключу (.pub): " manual_key
+    if [[ -z "$manual_key" || ! -f "$manual_key" ]]; then
+      echo "Ошибка: файл ключа не найден: '$manual_key'" >&2
+      return 1
+    fi
+    printf '%s\n' "$manual_key"
+    return 0
+  fi
+
+  # Если найден ровно один ключ — предлагаем подтвердить его использование по умолчанию
+  if [[ "${#pub_keys[@]}" -eq 1 ]]; then
+    local only_key="${pub_keys[0]}"
+    read -r -p "Найден ключ '$only_key'. Использовать его? [Y/n]: " answer
+    case "${answer:-Y}" in
+      [Yy]*|"")
+        printf '%s\n' "$only_key"
+        return 0
+        ;;
+    esac
+  fi
+
+  # Выводим пронумерованный список всех найденных *.pub ключей и пункт для ручного ввода
+  echo "Найденные публичные ключи в $ssh_dir:" >&2
+  local i=1
+  for key_path in "${pub_keys[@]}"; do
+    echo "  $i) $key_path" >&2
+    ((i++))
+  done
+  echo "  $i) Указать другой путь вручную" >&2
+
+  while true; do
+    read -r -p "Выберите номер ключа [1-$i]: " choice
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#pub_keys[@]} )); then
+      printf '%s\n' "${pub_keys[$((choice - 1))]}"
+      return 0
+    elif [[ "$choice" == "$i" ]]; then
+      read -r -p "Введите путь к публичному ключу (.pub): " custom_key
+      if [[ -n "$custom_key" && -f "$custom_key" ]]; then
+        printf '%s\n' "$custom_key"
+        return 0
+      fi
+      echo "Файл не найден, повторите ввод." >&2
+    else
+      echo "Некорректный выбор. Введите число от 1 до $i." >&2
+    fi
+  done
+}
+
+SSH_PUB_KEY_PATH="$(select_ssh_pub_key)"
+KEY="$(cat "$SSH_PUB_KEY_PATH")"
+echo "Используется публичный SSH-ключ: $SSH_PUB_KEY_PATH"
 
 # Создаём каталог пула при необходимости и скачиваем базовый образ, если его ещё нет
-
 sudo mkdir -p "$POOL"
-[[ -f "$IMG" ]] || sudo curl -fL "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img" -o "$IMG"
+if [[ ! -f "$IMG" ]]; then
+  echo "Скачиваем базовый образ Ubuntu 22.04 в $IMG..."
+  sudo curl -fL "$IMG_URL" -o "$IMG"
+fi
 
+# Создаём временный каталог для файлов cloud-init и гарантируем его удаление при выходе
+tmp_seed="$(mktemp -d /tmp/k8s-seed.XXXXXX)"
+cleanup() {
+  rm -rf "$tmp_seed"
+}
+trap cleanup EXIT
 
-# Перебираем нужные ВМ в формате "имя:vcpu:озу_в_МБ"
+# Перебираем нужные ВМ в формате "имя_узла:vcpu:озу_в_МБ"
 for item in "k8s-master:2:3072" "k8s-worker1:2:2048" "k8s-worker2:2:2048"; do
-  # Разбиваем строку на переменные и пропускаем ВМ, если она уже есть в libvirt
+  # Разбиваем строку на переменные и пропускаем ВМ, если она уже существует в libvirt
   IFS=":" read -r name cpu ram <<< "$item"
-  virsh -c "$URI" dominfo "$name" >/dev/null 2>&1 && continue
+  if virsh -c "$URI" dominfo "$name" >/dev/null 2>&1; then
+    echo "ВМ '$name' уже существует в $URI — пропускаем."
+    continue
+  fi
 
-  # Готовим временную папку с конфигами cloud-init для первой загрузки ВМ
-  tmp_seed="/tmp/seed-$name"
-  mkdir -p "$tmp_seed"
+  echo "Подготовка конфигурации cloud-init и диска для '$name' (${cpu} vCPU, ${ram} МБ RAM)..."
+
+  # Формируем user-data: задаём hostname, пользователя ubuntu с sudo без пароля и SSH-ключ.
+  # Элемент списка ssh_authorized_keys должен иметь отступ относительно ключа словаря.
   cat << USER > "$tmp_seed/user-data"
 #cloud-config
 hostname: $name
@@ -45,34 +145,45 @@ package_update: false
 USER
 
   # Записываем идентификатор инстанса и локальное имя хоста для cloud-init
-
   printf "instance-id: %s\nlocal-hostname: %s\n" "$name" "$name" > "$tmp_seed/meta-data"
 
-  # Собираем загрузочный ISO-образ с данными cloud-init
-  
-  cloud-localds "$tmp_seed/seed.iso" "$tmp_seed/user-data" "$tmp_seed/meta-data"
+  # Собираем загрузочный ISO-образ с данными cloud-init и переносим в пул libvirt
+  cloud-localds "$tmp_seed/seed-$name.iso" "$tmp_seed/user-data" "$tmp_seed/meta-data"
+  sudo cp "$tmp_seed/seed-$name.iso" "$POOL/seed-$name.iso"
 
-  # Копируем ISO в каталог libvirt, создаём тонкий диск 20G поверх базового образа и чистим временную папку
-
-  sudo cp "$tmp_seed/seed.iso" "$POOL/seed-$name.iso"
+  # Создаём образ диска 20G с динамическим выделением ресурсов поверх базового образа
   sudo qemu-img create -f qcow2 -F qcow2 -b "$IMG" "$POOL/$name.qcow2" 20G
-  rm -rf "$tmp_seed"
 
-  # Создаём и запускаем ВМ в сети default с подключённым диском и CD-ROM cloud-init
-
+  # Импортируем образ и запускаем ВМ в сети default с интерфейсом virtio
   virt-install --connect "$URI" \
-    --name "$name" --memory "$ram" --vcpus "$cpu" \
+    --name "$name" \
+    --memory "$ram" \
+    --vcpus "$cpu" \
     --disk "path=$POOL/$name.qcow2,format=qcow2" \
     --disk "path=$POOL/seed-$name.iso,device=cdrom" \
-    --import --os-variant ubuntu22.04 \
+    --import \
+    --os-variant ubuntu22.04 \
     --network network=default,model=virtio \
-    --graphics none --noautoconsole
+    --graphics none \
+    --noautoconsole
 done
 
-# Ждём загрузки ОС и получения IP по DHCP, затем выводим адреса каждой ВМ
-
-sleep 25
+# Ожидаем получения IPv4-адресов по DHCP и выводим сетевую информацию по каждому узлу
+echo "Ожидание выдачи IPv4-адресов по DHCP..."
 for name in k8s-master k8s-worker1 k8s-worker2; do
+  ip=""
+  for _ in $(seq 1 30); do
+    ip="$(virsh -c "$URI" domifaddr "$name" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1 || true)"
+    if [[ -n "$ip" ]]; then
+      break
+    fi
+    sleep 2
+  done
+
   echo "=== $name ==="
-  virsh -c "$URI" domifaddr "$name" || true
+  if [[ -n "$ip" ]]; then
+    echo "IPv4: $ip"
+  else
+    echo "IPv4 пока не получен (проверьте вручную: virsh -c $URI domifaddr $name)"
+  fi
 done

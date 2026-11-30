@@ -1,0 +1,266 @@
+---
+# Первый блок: базовая подготовка всех узлов кластера (control plane и workers)
+- name: Base configuration and container runtime on all Kubernetes nodes
+  hosts: k8s_cluster
+  become: true
+  vars:
+    # Версия репозитория Kubernetes (пакеты kubelet/kubeadm/kubectl ставятся из этой ветки)
+    k8s_version: "v1.30"
+    # Подсеть подов, совпадающая с конфигурацией Flannel
+    pod_network_cidr: "10.244.0.0/16"
+
+  tasks:
+    - name: Set system hostname from inventory name
+      # Задаём hostname узла согласно имени в inventory.ini (k8s-master, k8s-worker1, k8s-worker2)
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Ensure /etc/hosts contains all cluster nodes
+      # Добавляем в /etc/hosts соответствия IP -> имя для всех узлов кластера,
+      # чтобы узлы надёжно резолвили друг друга даже без внешнего DNS
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        line: "{{ hostvars[item].ansible_host }} {{ item }}"
+        state: present
+      loop: "{{ groups['k8s_cluster'] }}"
+
+    - name: Ensure passwordless sudo for ubuntu user
+      # Гарантируем право выполнения sudo без пароля для пользователя ubuntu и проверяем синтаксис visudo
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/90-ubuntu-nopasswd
+        content: "ubuntu ALL=(ALL) NOPASSWD:ALL\n"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: "visudo -cf %s"
+
+    - name: Update apt cache and install base prerequisites
+      # Обновляем кеш apt (не чаще раза в час) и ставим утилиты для работы с HTTPS-репозиториями и ключами
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+
+    - name: Disable swap immediately
+      # kubelet по умолчанию требует отключённый swap; changed_when: false сохраняет идемпотентность
+      ansible.builtin.command:
+        cmd: swapoff -a
+      changed_when: false
+
+    - name: Disable swap permanently in /etc/fstab
+      # Комментируем активные строки swap в /etc/fstab, чтобы swap не вернулся после перезагрузки
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#].*\s+swap\s+.*)$'
+        replace: '# \1'
+
+    - name: Load required kernel modules for Kubernetes
+      # Загружаем overlay (для файловой системы контейнеров) и br_netfilter (для сетевых правил мостов)
+      community.general.modprobe:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - overlay
+        - br_netfilter
+
+    - name: Persist kernel modules across reboots
+      # Фиксируем автозагрузку модулей ядра при старте системы
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/k8s.conf
+        content: |
+          overlay
+          br_netfilter
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Configure sysctl parameters for Kubernetes networking
+      # Включаем проброс трафика через iptables для мостов и IP forwarding, сразу применяя параметры
+      ansible.posix.sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        sysctl_file: /etc/sysctl.d/k8s.conf
+        reload: true
+      loop:
+        - { key: "net.bridge.bridge-nf-call-iptables", value: "1" }
+        - { key: "net.bridge.bridge-nf-call-ip6tables", value: "1" }
+        - { key: "net.ipv4.ip_forward", value: "1" }
+
+    - name: Create keyrings directory for apt repositories
+      # Создаём каталог для хранения GPG-ключей сторонних репозиториев
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Add Docker GPG key
+      # Скачиваем официальный GPG-ключ репозитория Docker
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add Docker apt repository
+      # Подключаем стабильный репозиторий Docker под архитектуру amd64 и текущий релиз Ubuntu
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        filename: docker
+        state: present
+
+    - name: Install Docker and containerd
+      # Ставим Docker Engine, CLI и containerd
+      ansible.builtin.apt:
+        update_cache: true
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+        state: present
+
+    - name: Generate default containerd configuration
+      # Получаем дефолтный конфиг containerd для последующей настройки cgroup драйвера
+      ansible.builtin.command:
+        cmd: containerd config default
+      register: containerd_default_cfg
+      changed_when: false
+
+    - name: Write containerd config with SystemdCgroup enabled
+      # Записываем конфигурацию containerd в /etc/containerd/config.toml
+      ansible.builtin.copy:
+        dest: /etc/containerd/config.toml
+        content: "{{ containerd_default_cfg.stdout }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: containerd_cfg
+
+    - name: Enable SystemdCgroup in /etc/containerd/config.toml
+      # Переводим containerd на systemd cgroup драйвер, чтобы он совпадал с драйвером kubelet
+      ansible.builtin.replace:
+        path: /etc/containerd/config.toml
+        regexp: 'SystemdCgroup = false'
+        replace: 'SystemdCgroup = true'
+      register: systemd_cgroup_cfg
+
+    - name: Ensure containerd and docker services are started and enabled
+      # Запускаем службы и добавляем в автозагрузку; перезапускаем только если менялся конфиг containerd
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: "{{ 'restarted' if (containerd_cfg.changed or systemd_cgroup_cfg.changed) else 'started' }}"
+        enabled: true
+      loop:
+        - containerd
+        - docker
+
+    - name: Add Kubernetes GPG key
+      # Скачиваем ключ репозитория pkgs.k8s.io для выбранной ветки Kubernetes
+      ansible.builtin.get_url:
+        url: "https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/Release.key"
+        dest: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+        mode: "0644"
+
+    - name: Add Kubernetes apt repository
+      # Подключаем apt-репозиторий Kubernetes
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/ /"
+        filename: kubernetes
+        state: present
+
+    - name: Install kubelet, kubeadm, and kubectl
+      # Устанавливаем основные компоненты кластера на все узлы
+      ansible.builtin.apt:
+        update_cache: true
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+
+    - name: Hold kubelet, kubeadm, and kubectl packages at current version
+      # Ставим hold на пакеты в dpkg, чтобы apt upgrade не обновил их случайно и не рассинхронизировал кластер
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - kubelet
+        - kubeadm
+        - kubectl
+
+# Второй блок: инициализация управляющего узла и установка сетевого плагина
+- name: Initialize control plane and install Flannel CNI
+  hosts: masters
+  become: true
+  vars:
+    pod_network_cidr: "10.244.0.0/16"
+    flannel_manifest_url: "https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml"
+
+  tasks:
+    - name: Check if Kubernetes cluster is already initialized
+      # Проверяем наличие admin.conf как признак уже выполненного kubeadm init (для идемпотентности)
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: admin_conf
+
+    - name: Initialize Kubernetes control plane with kubeadm
+      # Инициализируем control plane только если кластер ещё не развёрнут
+      ansible.builtin.command:
+        cmd: "kubeadm init --pod-network-cidr={{ pod_network_cidr }}"
+      when: not admin_conf.stat.exists
+
+    - name: Create .kube directory for ubuntu user
+      # Готовим каталог ~/.kube для работы с kubectl под пользователем ubuntu
+      ansible.builtin.file:
+        path: /home/ubuntu/.kube
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: "0755"
+
+    - name: Copy admin.conf to /home/ubuntu/.kube/config
+      # Копируем kubeconfig администратора с правами доступа только для владельца
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /home/ubuntu/.kube/config
+        remote_src: true
+        owner: ubuntu
+        group: ubuntu
+        mode: "0600"
+
+    - name: Install Flannel Pod Network add-on
+      # Применяем манифест Flannel; changed_when отмечает реальное создание/обновление ресурсов
+      ansible.builtin.command:
+        cmd: "kubectl apply -f {{ flannel_manifest_url }}"
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      register: flannel_apply
+      changed_when: "'created' in flannel_apply.stdout or 'configured' in flannel_apply.stdout"
+
+    - name: Generate kubeadm join command for worker nodes
+      # Генерируем свежую команду присоединения для воркеров (changed_when: false)
+      ansible.builtin.command:
+        cmd: kubeadm token create --print-join-command
+      register: join_cmd
+      changed_when: false
+
+# Третий блок: присоединение рабочих узлов к кластеру
+- name: Join worker nodes to Kubernetes cluster
+  hosts: workers
+  become: true
+  tasks:
+    - name: Check if node is already joined to a cluster
+      # Если kubelet.conf уже существует, узел уже присоединён — повторно kubeadm join не запускаем
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_conf
+
+    - name: Join worker node to control plane
+      # Выполняем join-команду, сгенерированную на узле из группы masters
+      ansible.builtin.command:
+        cmd: "{{ hostvars[groups['masters'][0]]['join_cmd'].stdout }}"
+      when: not kubelet_conf.stat.exists
