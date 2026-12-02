@@ -1,0 +1,23 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: my-app
+  namespace: app-demo
+  annotations:
+    # Нормализует путь запроса при проксировании в бэкенд-сервис
+    nginx.ingress.kubernetes.io/rewrite-target: /
+spec:
+  # Указывает контроллеру ingress-nginx обрабатывать этот объект Ingress
+  ingressClassName: nginx
+  rules:
+    # Доменное имя, по которому маршрутизируется трафик
+    - host: app.demo.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: my-app
+                port:
+                  number: 80

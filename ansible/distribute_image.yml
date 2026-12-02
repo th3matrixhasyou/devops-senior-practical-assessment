@@ -1,0 +1,49 @@
+---
+# Плейбук доставки локального Docker-образа с хоста управления (thematrix)
+# в containerd рабочих узлов Kubernetes (k8s-worker1, k8s-worker2)
+- name: Distribute local Docker image to Kubernetes worker nodes
+  hosts: workers
+  become: true
+  vars:
+    # Имя и тег образа, собранного на хосте управления через docker/build_and_push.sh
+    app_image: "my-app:v1.0.0"
+    # Временный путь для tar-архива образа на контроллере и на воркерах
+    archive_path: "/tmp/my-app-v1.0.0.tar"
+
+  tasks:
+    # Выгружаем образ из локального Docker-демона на хосте запуска Ansible (thematrix)
+    - name: Export Docker image to tar archive on control host
+      ansible.builtin.command:
+        cmd: "docker save {{ app_image }} -o {{ archive_path }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    # Копируем архив образа на каждый рабочий узел (k8s-worker1, k8s-worker2)
+    - name: Copy image archive to worker node
+      ansible.builtin.copy:
+        src: "{{ archive_path }}"
+        dest: "{{ archive_path }}"
+        mode: "0644"
+
+    # Импортируем образ в пространство имён k8s.io containerd, которое использует kubelet
+    - name: Import image into containerd k8s.io namespace
+      ansible.builtin.command:
+        cmd: "ctr -n k8s.io images import {{ archive_path }}"
+      register: ctr_import
+      changed_when: "'unpacking' in ctr_import.stdout or ctr_import.rc == 0"
+
+    # Удаляем временный архив на рабочем узле после успешного импорта
+    - name: Remove temporary image archive on worker node
+      ansible.builtin.file:
+        path: "{{ archive_path }}"
+        state: absent
+
+    # Удаляем временный архив на хосте управления после завершения задачи на всех воркерах
+    - name: Remove temporary image archive on control host
+      ansible.builtin.file:
+        path: "{{ archive_path }}"
+        state: absent
+      delegate_to: localhost
+      become: false
+      run_once: true
