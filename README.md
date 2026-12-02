@@ -1,6 +1,6 @@
 # DevOps Senior Practical Assessment
 
-Репозиторий для выполнения практического задания по автоматизации инфраструктуры и развёртыванию приложения в Kubernetes. На текущем этапе подняты три виртуальные машины на базе KVM/QEMU и libvirt, проверен доступ по SSH и `sudo`, а через Ansible развёрнут Kubernetes-кластер из трёх узлов (`k8s-master`, `k8s-worker1`, `k8s-worker2`).
+Репозиторий для выполнения практического задания по автоматизации инфраструктуры, контейнеризации и развёртыванию приложения в Kubernetes. На текущем этапе подняты три виртуальные машины на базе KVM/QEMU и libvirt, проверен доступ по SSH и `sudo`, через Ansible развёрнут Kubernetes-кластер из трёх узлов (`k8s-master`, `k8s-worker1`, `k8s-worker2`), а также собраны и проверены Docker-образ приложения (`my-app:v1.0.0`) и скрипт сборки/тестирования.
 
 ## Архитектура решения
 
@@ -12,7 +12,12 @@
 - `k8s-worker1` — 2 vCPU, 2048 МБ RAM, диск 20G (`qcow2`), текущий IP: `192.168.122.217`
 - `k8s-worker2` — 2 vCPU, 2048 МБ RAM, диск 20G (`qcow2`), текущий IP: `192.168.122.207`
 
-Скрипт `scripts/create_vms.sh` создаёт и запускает виртуальные машины, скрипт `scripts/start_or_stop_vms.sh` управляет их состоянием (`up`, `down`, `status` с выводом IPv4), а `ansible/inventory.ini` и `ansible/infrastructure.yml` автоматизируют подготовку узлов и развёртывание кластера Kubernetes.
+Компоненты решения распределены по следующим директориям:
+
+- `scripts/create_vms.sh` и `scripts/start_or_stop_vms.sh` — создание и управление жизненным циклом виртуальных машин (`up`, `down`, `status` с выводом IPv4).
+- `ansible/inventory.ini` и `ansible/infrastructure.yml` — базовая настройка узлов, `containerd`/Docker, установка `kubeadm`/`kubelet`/`kubectl`, инициализация control plane, установка Flannel и присоединение воркеров.
+- `docker/app/` (`go.mod`, `main.go`) — HTTP-сервис на Go с эндпоинтами `/` и `/health`.
+- `docker/Dockerfile` и `docker/build_and_push.sh` — многостадийная сборка образа `my-app:<tag>`, автоматический smoke-тест эндпоинтов `/` и `/health` и опциональная отправка в Docker Registry.
 
 ## Ключевые решения
 
@@ -22,6 +27,8 @@
 - **Интерактивный выбор SSH-ключа в `scripts/create_vms.sh`:** скрипт поддерживает явную переменную `SSH_PUB_KEY`, а при её отсутствии сканирует `~/.ssh/*.pub` и предлагает выбрать нужный публичный ключ из списка или указать путь вручную, чтобы не зависеть от конкретного имени ключа на разных машинах.
 - **Динамические IP из DHCP сети `default`:** адреса назначает `dnsmasq` из подсети `192.168.122.0/24`, поэтому при каждом новом создании или перезапуске ВМ адреса могут меняться и фиксируются в `ansible/inventory.ini` по факту запуска.
 - **Разделение скриптов создания и управления ВМ:** `scripts/create_vms.sh` используется для первичного развёртывания, а `scripts/start_or_stop_vms.sh` — для запуска (`up`), штатного выключения (`down`) и проверки статуса (`status`) с актуальными IPv4-адресами.
+- **Многостадийная сборка Docker и запуск от non-root (`appuser`):** стадия `builder` на `golang:1.22-alpine` собирает статический бинарник (`CGO_ENABLED=0`, `-ldflags="-s -w"`), а стадия `runtime` на `alpine:3.20` содержит только `ca-certificates`, сам бинарник и непривилегированного пользователя `appuser` (без компилятора Go и лишних утилит).
+- **Автоматический smoke-тест перед публикацией образа:** `docker/build_and_push.sh` поднимает временный контейнер, проверяет HTTP `200` на `/` и `/health`, очищает контейнер через `trap cleanup EXIT` и выполняет `docker push` только при переданном `--push` и заданной переменной `REGISTRY`.
 
 ## Текущая структура репозитория
 
@@ -31,12 +38,18 @@ devops-senior-practical-assessment/
 ├── ansible/
 │   ├── infrastructure.yml
 │   └── inventory.ini
+├── docker/
+│   ├── Dockerfile
+│   ├── build_and_push.sh
+│   └── app/
+│       ├── go.mod
+│       └── main.go
 └── scripts/
     ├── create_vms.sh
     └── start_or_stop_vms.sh
 ```
 
-## Инструкции по развёртыванию
+## Инструкции по развёртыванию и проверке
 
 ### 1. Выбор SSH-ключа и запуск `scripts/create_vms.sh`
 
@@ -73,7 +86,7 @@ done
 
 *Проверка:* каждый узел возвращает своё имя (`k8s-master`, `k8s-worker1`, `k8s-worker2`) и `root` от `sudo -n id -un`.
 
-### 4. Развёртывание кластера Kubernetes через Ansible
+### 4. Развёртывание и проверка кластера Kubernetes через Ansible
 
 Зафиксируйте актуальные IP-адреса в `ansible/inventory.ini`, проверьте связность, синтаксис и запустите плейбук `ansible/infrastructure.yml`:
 
@@ -81,6 +94,26 @@ done
 ansible -i ansible/inventory.ini all -m ping
 ansible-playbook -i ansible/inventory.ini ansible/infrastructure.yml --syntax-check
 ansible-playbook -i ansible/inventory.ini ansible/infrastructure.yml
+ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 "kubectl get nodes -o wide && kubectl get pods -A"
 ```
 
-*Проверка:* плейбук завершается без ошибок (`failed=0`), повторный запуск проходит идемпотентно, а `kubectl get nodes -o wide` на `k8s-master` показывает `k8s-master`, `k8s-worker1` и `k8s-worker2` в статусе `Ready`.
+*Проверка:* плейбук завершается без ошибок (`failed=0`), повторный запуск проходит идемпотентно, `kubectl get nodes -o wide` показывает `k8s-master`, `k8s-worker1` и `k8s-worker2` в статусе `Ready`, а системные поды (включая `kube-flannel` и `coredns`) находятся в статусе `Running`.
+
+### 5. Сборка и тестирование Docker-образа (`my-app:v1.0.0`)
+
+Убедитесь, что демон Docker запущен, и запустите скрипт `docker/build_and_push.sh` с нужным тегом (из корня репозитория или из каталога `docker/`):
+
+```bash
+sudo systemctl enable --now docker
+./docker/build_and_push.sh v1.0.0
+docker image inspect --format='{{.Config.User}}' my-app:v1.0.0
+docker images my-app:v1.0.0
+```
+
+Для публикации в реестр при заданном `REGISTRY`:
+
+```bash
+REGISTRY=[your-registry.example.com/namespace](https://your-registry.example.com/namespace) ./docker/build_and_push.sh v1.0.0 --push
+```
+
+*Проверка:* скрипт собирает образ `my-app:v1.0.0`, запускает временный контейнер, проверяет ответ `HTTP 200` на `/` и `/health`, удаляет временный контейнер после завершения, а `docker image inspect` выводит `appuser`.
