@@ -5,10 +5,11 @@
   hosts: workers
   become: true
   vars:
-    # Имя и тег образа, собранного на хосте управления через docker/build_and_push.sh
+    # Имя и тег образа в локальном Docker на хосте управления (по умолчанию my-app:v1.0.0)
     app_image: "my-app:v1.0.0"
-    # Временный путь для tar-архива образа на контроллере и на воркерах
-    archive_path: "/tmp/my-app-v1.0.0.tar"
+    # Имя tar-архива строится автоматически из app_image (заменяем '/' и ':' на '-')
+    image_slug: "{{ app_image | regex_replace('[^a-zA-Z0-9._-]', '-') }}"
+    archive_path: "/tmp/{{ image_slug }}.tar"
 
   tasks:
     # Выгружаем образ из локального Docker-демона на хосте запуска Ansible (thematrix)
@@ -19,7 +20,7 @@
       become: false
       run_once: true
 
-    # Копируем архив образа на каждый рабочий узел (k8s-worker1, k8s-worker2)
+    # Копируем tar-архив образа на каждый рабочий узел (k8s-worker1, k8s-worker2)
     - name: Copy image archive to worker node
       ansible.builtin.copy:
         src: "{{ archive_path }}"
@@ -33,7 +34,7 @@
       register: ctr_import
       changed_when: "'unpacking' in ctr_import.stdout or ctr_import.rc == 0"
 
-    # Удаляем временный архив на рабочем узле после успешного импорта
+    # Удаляем временный архив на рабочем узле после импорта
     - name: Remove temporary image archive on worker node
       ansible.builtin.file:
         path: "{{ archive_path }}"

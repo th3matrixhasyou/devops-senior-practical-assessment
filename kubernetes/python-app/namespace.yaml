@@ -1,0 +1,5 @@
+# Отдельное пространство имён для Python-сервиса, чтобы не смешивать его с app-demo
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: python-app
