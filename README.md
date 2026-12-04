@@ -1,8 +1,8 @@
 # DevOps Senior Practical Assessment
 
-Репозиторий для выполнения практического задания по автоматизации инфраструктуры, контейнеризации и развёртыванию приложения в Kubernetes. На текущем этапе подняты три виртуальные машины на базе KVM/QEMU и libvirt, проверен доступ по SSH и sudo, через Ansible развёрнут Kubernetes-кластер из трёх узлов (`k8s-master`, `k8s-worker1`, `k8s-worker2`, версия `v1.30.14`, `containerd://2.4.2`), собраны и проверены Docker-образы (`my-app:v1.0.0` и `python-sort-status:v1.0.0`), настроен воспроизводимый деплой через Ansible с Nginx Ingress Controller (`app.demo.local` и `sort-status.local`), подготовлены скрипт диагностики `scripts/diagnostic_tools.sh` и сценарий поиска неисправностей в `kubernetes/broken/`, а также реализован и проверен Python-сервис в `src/python-app/` с эндпоинтами `POST /sort` (`quicksort`) и `GET /status` (уникальные IP за последний час).
+Репозиторий для выполнения практического задания по автоматизации инфраструктуры, контейнеризации и развёртыванию приложения в Kubernetes. На текущем этапе подняты три виртуальные машины на базе KVM/QEMU и libvirt, проверен доступ по SSH и sudo, через Ansible развёрнут Kubernetes-кластер из трёх узлов (`k8s-master`, `k8s-worker1`, `k8s-worker2`, версия `v1.30.14`, `containerd://2.4.2`), собраны и проверены Docker-образы (`my-app:v1.0.0` и `python-sort-status:v1.0.0`), настроен воспроизводимый деплой через Ansible с Nginx Ingress Controller (`app.demo.local` и `sort-status.local`), подготовлены скрипт диагностики `scripts/diagnostic_tools.sh` и сценарий поиска неисправностей в `kubernetes/broken/`, а также реализован и проверен Python-сервис в `src/python-app/` с эндпоинтами `POST /sort` (quicksort) и `GET /status` (уникальные IP за последний час).
 
-Описание архитектуры, дополнительные сценарии запуска и разбор ключевых решений подробно изложены в [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Описание архитектуры, дополнительные сценарии запуска и разбор ключевых решений подробно изложены в `docs/ARCHITECTURE.md`.
 
 ## Структура репозитория
 
@@ -50,6 +50,8 @@ devops-senior-practical-assessment/
 
 ## Инструкции по развёртыванию и проверке
 
+> **Примечание по IP-адресам:** IP-адреса виртуальных машин выдаются автоматически по DHCP, поэтому в командах ниже приведены примеры с адресами текущего кластера (`192.168.122.3` для `k8s-master`, `192.168.122.217` для `k8s-worker1`, `192.168.122.207` для `k8s-worker2`). Чтобы понять, какой IP относится к `k8s-master`, а какой — к воркеру (`k8s-worker1` или `k8s-worker2`), посмотрите соответствие имён и адресов в `ansible/inventory.ini` (параметр `ansible_host` у нужного узла) либо сверьте имя ВМ с IP в выводе `./scripts/start_or_stop_vms.sh status` и подставьте актуальные значения в команды.
+
 ### 1. Выбор SSH-ключа и запуск `scripts/create_vms.sh`
 
 Убедитесь, что на хосте установлены `virsh`, `qemu-img`, `cloud-localds`, `virt-install` и `curl` (на Fedora это пакеты `libvirt-client`, `qemu-img`, `cloud-image-utils`, `virt-install`, `curl`). При запуске `./create_vms.sh` скрипт предложит выбрать публичный ключ из `~/.ssh/*.pub` либо позволит передать путь через `SSH_PUB_KEY`:
@@ -72,7 +74,7 @@ virsh -c qemu:///system list --all
 
 *Проверка:* при выборе `status` (или после `up` / `down`) скрипт выводит состояние (`running`, `shut off`) и актуальный IPv4-адрес для `k8s-master`, `k8s-worker1` и `k8s-worker2`.
 
-### 3. Проверка доступа по SSH и `sudo`
+### 3. Проверка доступа по SSH и sudo
 
 Подставьте актуальные IP-адреса и путь к соответствующему приватному ключу (например, `~/.ssh/id_ed25519` или `~/.ssh/id_rsa`):
 
@@ -87,7 +89,7 @@ done
 
 ### 4. Развёртывание и проверка кластера Kubernetes через Ansible
 
-Скрипт добавит/перезапишет актуальные IP-адреса в `ansible/inventory.ini`, проверьте связность, синтаксис и запустите плейбук `ansible/infrastructure.yml`:
+Обновите актуальные IP-адреса в `ansible/inventory.ini`, проверьте связность, синтаксис и запустите плейбук `ansible/infrastructure.yml`:
 
 ```bash
 ansible -i ansible/inventory.ini all -m ping
@@ -110,14 +112,14 @@ docker image inspect --format='{{.Config.User}}' my-app:v1.0.0
 docker images my-app:v1.0.0
 ```
 
-*Проверка:* скрипт собирает образ `my-app:v1.0.0`, запускает временный контейнер, проверяет ответ HTTP 200 на `/` и `/health`, удаляет временный контейнер после завершения, а `docker image inspect` выводит `appuser`.
+*Проверка:* скрипт собирает образ `my-app:v1.0.0`, запускает временный контейнер, проверяет ответ `HTTP 200` на `/` и `/health`, удаляет временный контейнер после завершения, а `docker image inspect` выводит `appuser`.
 
 ### 6. Доставка образа на рабочие узлы и деплой приложения в Kubernetes
 
 Проверьте YAML-манифесты в `kubernetes/`, доставьте образ `my-app:v1.0.0` в `containerd` рабочих узлов через `ansible/distribute_image.yml` и разверните Ingress Controller + приложение через `ansible/deploy_app.yml`:
 
 ```bash
-python3 -c "import yaml, glob; [yaml.safe_load(open(f)) for f in glob.glob('kubernetes/*.yaml')]"
+python3 -c "import yaml, glob; [yaml.safe_load(open(f)) for f in glob.glob('kubernetes/**/*.yaml', recursive=True)]"
 ansible-playbook -i ansible/inventory.ini ansible/distribute_image.yml --syntax-check
 ansible-playbook -i ansible/inventory.ini ansible/distribute_image.yml
 ansible-playbook -i ansible/inventory.ini ansible/deploy_app.yml --syntax-check
@@ -128,7 +130,7 @@ ansible-playbook -i ansible/inventory.ini ansible/deploy_app.yml
 
 ### 7. Проверка ресурсов кластера и доступа через `app.demo.local`
 
-Проверьте состояние ресурсов в `app-demo` и `ingress-nginx`, узнайте HTTP `NodePort` сервиса `ingress-nginx-controller` и выполните запросы с заголовком `Host: app.demo.local`:
+Возьмите IP узла `k8s-master` для `ssh` и `kubectl`, а для `curl` — IP рабочего узла (`k8s-worker1` или `k8s-worker2`):
 
 ```bash
 ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
@@ -197,5 +199,30 @@ curl -sS -w "\nHTTP %{http_code}\n" -X POST "http://127.0.0.1:15000/sort" \
   -d '{"numbers": []}'
 ```
 
-*Проверка:* `py_compile` выводит `Syntax OK`, `docker image inspect` выводит `1000:1000`, `POST /sort` с массивом чисел возвращает `HTTP 200` и отсортированный через `quicksort` список, `GET /status` возвращает `HTTP 200` с количеством и списком уникальных IP за последний час, а некорректный ввод возвращает `HTTP 400`.
+*Проверка:* `py_compile` выводит `Syntax OK`, `docker image inspect` выводит `1000:1000`, `POST /sort` с массивом чисел возвращает `HTTP 200` и отсортированный через quicksort список, `GET /status` возвращает `HTTP 200` с количеством и списком уникальных IP за последний час, а некорректный ввод возвращает `HTTP 400`.
 
+### 10. Проверка `python-sort-status` в кластере Kubernetes
+
+Возьмите IP узла `k8s-master`, проверьте ресурсы в namespace `python-app` и получите HTTP `NodePort` контроллера `ingress-nginx`:
+
+```bash
+ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
+  "sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get all,endpoints,ingress -n python-app -o wide"
+
+HTTP_NODEPORT=$(ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
+  "sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get svc -n ingress-nginx ingress-nginx-controller -o jsonpath='{.spec.ports[?(@.name==\"http\")].nodePort}'")
+```
+
+Возьмите IP рабочего узла (`k8s-worker1` или `k8s-worker2`) и отправьте тестовые запросы на `POST /sort` и `GET /status` через `Ingress` (`sort-status.local`):
+
+```bash
+curl -s -w "\nHTTP %{http_code}\n" -X POST "http://192.168.122.217:${HTTP_NODEPORT}/sort" \
+  -H "Host: sort-status.local" \
+  -H "Content-Type: application/json" \
+  -d '{"numbers": [50, -12, 8, 0, 8, 2.5]}'
+
+curl -s -w "\nHTTP %{http_code}\n" "http://192.168.122.217:${HTTP_NODEPORT}/status" \
+  -H "Host: sort-status.local"
+```
+
+*Проверка:* `POST /sort` возвращает `HTTP 200` и отсортированный массив `[-12, 0, 2.5, 8, 8, 50]`, а `GET /status` — `HTTP 200` и счётчик уникальных IP за `3600` секунд.
