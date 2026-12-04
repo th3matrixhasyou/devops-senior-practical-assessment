@@ -1,1 +1,14 @@
 .venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+*.retry
+*.test
+*.out
+*.tar
+*.iso
