@@ -34,9 +34,7 @@
 ### Управление состоянием виртуальных машин
 
 ```bash
-./scripts/start_or_stop_vms.sh status
-./scripts/start_or_stop_vms.sh down
-./scripts/start_or_stop_vms.sh up
+./scripts/start_or_stop_vms.sh
 ```
 
 *Проверка:* команды `up`, `down` и `status` корректно меняют состояние ВМ в `libvirt` и выводят актуальные IPv4-адреса.
