@@ -43,28 +43,32 @@
 
 ### Проверка и запуск `python-sort-status` в кластере
 
-1. Проверьте ресурсы в namespace `python-app` и получите HTTP `NodePort` контроллера `ingress-nginx` (IP `k8s-master` и `k8s-worker1` берутся из `ansible/inventory.ini`):
+1. Проверка и запуск `python-sort-status` в кластере
+
+IP-адреса виртуальных машин выдаются автоматически по DHCP, поэтому в примере указаны адреса текущего кластера. Перед запуском проверьте актуальные IP в `ansible/inventory.ini` или через `./scripts/start_or_stop_vms.sh status` и при необходимости подставьте свои значения.
+
+1. Проверка и запуск `python-sort-status` в кластере
+
+IP-адреса виртуальных машин выдаются автоматически по DHCP, поэтому в командах ниже приведены примеры с адресами текущего кластера. Чтобы понять, какой IP относится к `k8s-master`, а какой — к воркеру (`k8s-worker1` или `k8s-worker2`), посмотрите соответствие имён и адресов в `ansible/inventory.ini` (параметр `ansible_host` у нужного узла) либо сверьте имя ВМ с IP в выводе `./scripts/start_or_stop_vms.sh status` и подставьте актуальные значения в команды.
+
+1. Возьмите IP узла `k8s-master`, проверьте ресурсы в namespace `python-app` и получите HTTP `NodePort` контроллера `ingress-nginx`:
 
 ```bash
-MASTER_IP="$(awk '$1 == "k8s-master" {for (i=2; i<=NF; i++) if ($i ~ /^ansible_host=/) {sub(/^ansible_host=/, "", $i); print $i}}' ansible/inventory.ini)"
-WORKER_IP="$(awk '$1 == "k8s-worker1" {for (i=2; i<=NF; i++) if ($i ~ /^ansible_host=/) {sub(/^ansible_host=/, "", $i); print $i}}' ansible/inventory.ini)"
-
-ssh -i ~/.ssh/id_ed25519 "ubuntu@${MASTER_IP}" \
+ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
   "sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get all,endpoints,ingress -n python-app -o wide"
 
-HTTP_NODEPORT="$(ssh -i ~/.ssh/id_ed25519 "ubuntu@${MASTER_IP}" \
-  "sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get svc -n ingress-nginx ingress-nginx-controller -o jsonpath='{.spec.ports[?(@.name==\"http\")].nodePort}'")"
-```
+HTTP_NODEPORT=$(ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
+  "sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get svc -n ingress-nginx ingress-nginx-controller -o jsonpath='{.spec.ports[?(@.name==\"http\")].nodePort}'")
 
-2. Отправьте тестовые запросы на `POST /sort` и `GET /status` через `Ingress` (`sort-status.local`):
+2. Возьмите IP любого рабочего узла (`8s-worker` или `k8s-worker`) и отправьте тестовые запросы на `POST /sort` и `GET /status` через `Ingress` (`sort-status.local`):
 
 ```bash
-curl -s -w "\nHTTP %{http_code}\n" -X POST "http://${WORKER_IP}:${HTTP_NODEPORT}/sort" \
+curl -s -w "\nHTTP %{http_code}\n" -X POST "http://192.168.122.217:${HTTP_NODEPORT}/sort" \
   -H "Host: sort-status.local" \
   -H "Content-Type: application/json" \
   -d '{"numbers": [50, -12, 8, 0, 8, 2.5]}'
 
-curl -s -w "\nHTTP %{http_code}\n" "http://${WORKER_IP}:${HTTP_NODEPORT}/status" \
+curl -s -w "\nHTTP %{http_code}\n" "http://192.168.122.217:${HTTP_NODEPORT}/status" \
   -H "Host: sort-status.local"
 ```
 
