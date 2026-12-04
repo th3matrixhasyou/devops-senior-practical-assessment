@@ -1,66 +1,81 @@
 ---
-# Плейбук доставки локального Docker-образа с хоста управления (thematrix)
-# в containerd рабочих узлов Kubernetes (k8s-worker1, k8s-worker2)
-- name: Distribute local Docker image to Kubernetes worker nodes
+# Плейбук доставки локальных Docker-образов с хоста управления (thematrix)
+# в containerd (namespace k8s.io) на рабочие узлы Kubernetes
+- name: Distribute local Docker images to Kubernetes worker nodes
   hosts: workers
   become: true
   vars:
-    # Имя и тег образа в локальном Docker на хосте управления (по умолчанию my-app:v1.0.0)
-    app_image: "my-app:v1.0.0"
-    # Имя tar-архива строится автоматически из app_image (заменяем недопустимые символы на '-')
-    image_slug: "{{ app_image | regex_replace('[^a-zA-Z0-9._-]', '-') }}"
-    archive_path: "/tmp/{{ image_slug }}.tar"
+    # Список образов по умолчанию для автоматической доставки без ручных флагов
+    app_images:
+      - "my-app:v1.0.0"
+      - "python-sort-status:v1.0.0"
+    # Необязательный одиночный образ для точечного запуска через -e app_image=...
+    app_image: ""
 
   tasks:
+    # Формируем итоговый список образов: либо переданный через -e app_image, либо весь app_images
+    - name: Build effective list of images to distribute
+      ansible.builtin.set_fact:
+        effective_images: "{{ [app_image] if (app_image | length > 0) else app_images }}"
+
+    # Проверяем наличие каждого образа в containerd (k8s.io) на воркере, чтобы не импортировать повторно
     - name: Check if image already exists in containerd k8s.io namespace
       ansible.builtin.shell: |
         set -euo pipefail
-        ctr -n k8s.io images ls -q | grep -Fxq -e "{{ app_image }}" -e "docker.io/library/{{ app_image }}"
+        ctr -n k8s.io images ls -q | grep -Fxq -e "{{ item }}" -e "docker.io/library/{{ item }}"
       args:
         executable: /bin/bash
-      register: ctr_image_check
+      loop: "{{ effective_images }}"
+      register: ctr_image_checks
       changed_when: false
       failed_when: false
 
-    - name: Export Docker image to tar archive on control host
-      ansible.builtin.command:
-        cmd: "docker save {{ app_image }} -o {{ archive_path }}"
+    # Выгружаем отсутствующие образы в tar-архивы на хосте управления один раз
+    - name: Export missing Docker images to tar archives on control host
+      ansible.builtin.command: >
+        docker save {{ item.item }}
+        -o /tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar
       delegate_to: localhost
       become: false
       run_once: true
-      when: >
-        ansible_play_hosts
-        | map('extract', hostvars, 'ctr_image_check')
-        | selectattr('rc', 'defined')
-        | selectattr('rc', 'ne', 0)
-        | list | length > 0
+      loop: "{{ ctr_image_checks.results }}"
+      when: item.rc != 0
 
+    # Копируем tar-архив на рабочий узел, где образа ещё нет
     - name: Copy image archive to worker node
       ansible.builtin.copy:
-        src: "{{ archive_path }}"
-        dest: "{{ archive_path }}"
+        src: "/tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
+        dest: "/tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
         mode: "0644"
-      when: ctr_image_check.rc != 0
+      loop: "{{ ctr_image_checks.results }}"
+      when: item.rc != 0
 
+    # Импортируем образ в пространство имён k8s.io, откуда его забирает kubelet
     - name: Import image into containerd k8s.io namespace
       ansible.builtin.command:
-        cmd: "ctr -n k8s.io images import {{ archive_path }}"
-      register: ctr_import
-      changed_when: ctr_import.rc == 0
-      when: ctr_image_check.rc != 0
+        cmd: "ctr -n k8s.io images import /tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
+      loop: "{{ ctr_image_checks.results }}"
+      when: item.rc != 0
+      register: ctr_imports
+      changed_when: ctr_imports.rc == 0
 
+    # Удаляем временный архив на воркере после импорта
     - name: Remove temporary image archive on worker node
       ansible.builtin.file:
-        path: "{{ archive_path }}"
+        path: "/tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
         state: absent
+      loop: "{{ ctr_image_checks.results }}"
       changed_when: false
-      when: ctr_image_check.rc != 0
+      when: item.rc != 0
 
+    # Удаляем временный архив на хосте управления после доставки
     - name: Remove temporary image archive on control host
       ansible.builtin.file:
-        path: "{{ archive_path }}"
+        path: "/tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
         state: absent
       delegate_to: localhost
       become: false
       run_once: true
+      loop: "{{ ctr_image_checks.results }}"
       changed_when: false
+      when: item.rc != 0

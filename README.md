@@ -207,9 +207,18 @@ curl -sS -w "\nHTTP %{http_code}\n" -X POST "http://127.0.0.1:15000/sort" \
 
 ### 10. Проверка `python-sort-status` в кластере Kubernetes
 
-Возьмите IP узла `k8s-master`, проверьте ресурсы в namespace `python-app` и получите HTTP `NodePort` контроллера `ingress-nginx`:
+Доставьте образы (`my-app:v1.0.0` и `python-sort-status:v1.0.0`) на рабочие узлы и разверните оба приложения (`app-demo` и `python-app`) через Ansible-плейбуки (списки образов и приложений заданы декларативно в плейбуках, ручная передача `-e` не требуется):
 
 ```bash
+# Доставляем локальные образы в containerd на рабочих узлах и разворачиваем оба стека в кластере
+ansible-playbook -i ansible/inventory.ini ansible/distribute_image.yml
+ansible-playbook -i ansible/inventory.ini ansible/deploy_app.yml
+```
+
+Возьмите IP узла k8s-master, проверьте ресурсы в namespace python-app и получите HTTP NodePort контроллера ingress-nginx:
+
+```bash
+# Проверяем ресурсы в namespace python-app и забираем HTTP NodePort контроллера ingress-nginx
 ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
   "sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get all,endpoints,ingress -n python-app -o wide"
 
@@ -217,16 +226,17 @@ HTTP_NODEPORT=$(ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
   "sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get svc -n ingress-nginx ingress-nginx-controller -o jsonpath='{.spec.ports[?(@.name==\"http\")].nodePort}'")
 ```
 
-Возьмите IP рабочего узла (`k8s-worker1` или `k8s-worker2`) и отправьте тестовые запросы на `POST /sort` и `GET /status` через `Ingress` (`sort-status.local`):
+Возьмите IP рабочего узла (k8s-worker1 или k8s-worker2) и отправьте тестовые запросы на POST /sort и GET /status через Ingress (sort-status.local):
 
 ```bash
-curl -s -w "\nHTTP %{http_code}\n" -X POST "http://192.168.122.217:${HTTP_NODEPORT}/sort" \
+# Отправляем тестовые запросы на /sort и /status через рабочий узел (k8s-worker1) и Host sort-status.local
+curl -s -w "\nHTTP %{http_code}\n" -X POST "http://192.168.122.39:${HTTP_NODEPORT}/sort" \
   -H "Host: sort-status.local" \
   -H "Content-Type: application/json" \
   -d '{"numbers": [50, -12, 8, 0, 8, 2.5]}'
 
-curl -s -w "\nHTTP %{http_code}\n" "http://192.168.122.217:${HTTP_NODEPORT}/status" \
+curl -s -w "\nHTTP %{http_code}\n" "http://192.168.122.39:${HTTP_NODEPORT}/status" \
   -H "Host: sort-status.local"
 ```
 
-*Проверка:* `POST /sort` возвращает `HTTP 200` и отсортированный массив `[-12, 0, 2.5, 8, 8, 50]`, а `GET /status` — `HTTP 200` и счётчик уникальных IP за `3600` секунд.
+Проверка: POST /sort возвращает HTTP 200 и отсортированный массив [-12, 0, 2.5, 8, 8, 50], а GET /status — HTTP 200 и счётчик уникальных IP за 3600 секунд.
