@@ -1,0 +1,67 @@
+# Deployment с запуском от непривилегированного пользователя 1000:1000, лимитами и пробами на /status
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: python-sort-status
+  namespace: python-app
+  labels:
+    app: python-sort-status
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: python-sort-status
+  template:
+    metadata:
+      labels:
+        app: python-sort-status
+    spec:
+      # Задаём явные числовые UID/GID для совместимости с runAsNonRoot: true в kubelet
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: python-sort-status
+          # Локальный образ, который доставляется в containerd (k8s.io) на воркеры через Ansible
+          image: python-sort-status:v1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "5000"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          # Ограничения ресурсов под нагрузку тестового стенда на ВМ
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          # Проверка живости процесса через эндпоинт /status
+          livenessProbe:
+            httpGet:
+              path: /status
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Проверка готовности пода принимать трафик через /status
+          readinessProbe:
+            httpGet:
+              path: /status
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3

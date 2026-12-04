@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-app
+  namespace: app-demo
+  labels:
+    app: my-app
+spec:
+  # Требуемое количество реплик для отказоустойчивости
+  replicas: 3
+  # Селектор должен совпадать с labels в spec.template.metadata.labels
+  selector:
+    matchLabels:
+      app: my-app
+  template:
+    metadata:
+      labels:
+        app: my-app
+    spec:
+      containers:
+        - name: my-app
+          # Образ доставлен в containerd (k8s.io) на рабочих узлах через ansible/distribute_image.yml
+          image: my-app:v1.0.0
+          # Не запрашивать образ из внешнего registry, если он уже присутствует локально в containerd
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              # Порт, на котором слушает Go-приложение внутри контейнера
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "8080"
+          # Readiness-проба: пока /health не вернёт 200, под не получает трафик от Service/Ingress
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Liveness-проба: при многократном сбое /health kubelet перезапустит контейнер
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Запросы и лимиты ресурсов для планировщика и защиты узла от OOM / перегрузки CPU
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          # Явный числовой UID/GID (>0) позволяет kubelet проверить runAsNonRoot без отказа CreateContainerConfigError
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop:
+                - ALL

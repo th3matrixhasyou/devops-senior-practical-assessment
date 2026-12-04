@@ -1,0 +1,21 @@
+# Ingress для маршрутизации внешнего HTTP-трафика по хосту sort-status.local через nginx-ingress
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: python-sort-status
+  namespace: python-app
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: sort-status.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: python-sort-status
+                port:
+                  number: 80
