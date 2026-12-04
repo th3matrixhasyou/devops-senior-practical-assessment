@@ -7,40 +7,55 @@
   vars:
     # Имя и тег образа в локальном Docker на хосте управления (по умолчанию my-app:v1.0.0)
     app_image: "my-app:v1.0.0"
-    # Имя tar-архива строится автоматически из app_image (заменяем '/' и ':' на '-')
+    # Имя tar-архива строится автоматически из app_image (заменяем недопустимые символы на '-')
     image_slug: "{{ app_image | regex_replace('[^a-zA-Z0-9._-]', '-') }}"
     archive_path: "/tmp/{{ image_slug }}.tar"
 
   tasks:
-    # Выгружаем образ из локального Docker-демона на хосте запуска Ansible (thematrix)
+    - name: Check if image already exists in containerd k8s.io namespace
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ctr -n k8s.io images ls -q | grep -Fxq -e "{{ app_image }}" -e "docker.io/library/{{ app_image }}"
+      args:
+        executable: /bin/bash
+      register: ctr_image_check
+      changed_when: false
+      failed_when: false
+
     - name: Export Docker image to tar archive on control host
       ansible.builtin.command:
         cmd: "docker save {{ app_image }} -o {{ archive_path }}"
       delegate_to: localhost
       become: false
       run_once: true
+      when: >
+        ansible_play_hosts
+        | map('extract', hostvars, 'ctr_image_check')
+        | selectattr('rc', 'defined')
+        | selectattr('rc', 'ne', 0)
+        | list | length > 0
 
-    # Копируем tar-архив образа на каждый рабочий узел (k8s-worker1, k8s-worker2)
     - name: Copy image archive to worker node
       ansible.builtin.copy:
         src: "{{ archive_path }}"
         dest: "{{ archive_path }}"
         mode: "0644"
+      when: ctr_image_check.rc != 0
 
-    # Импортируем образ в пространство имён k8s.io containerd, которое использует kubelet
     - name: Import image into containerd k8s.io namespace
       ansible.builtin.command:
         cmd: "ctr -n k8s.io images import {{ archive_path }}"
       register: ctr_import
-      changed_when: "'unpacking' in ctr_import.stdout or ctr_import.rc == 0"
+      changed_when: ctr_import.rc == 0
+      when: ctr_image_check.rc != 0
 
-    # Удаляем временный архив на рабочем узле после импорта
     - name: Remove temporary image archive on worker node
       ansible.builtin.file:
         path: "{{ archive_path }}"
         state: absent
+      changed_when: false
+      when: ctr_image_check.rc != 0
 
-    # Удаляем временный архив на хосте управления после завершения задачи на всех воркерах
     - name: Remove temporary image archive on control host
       ansible.builtin.file:
         path: "{{ archive_path }}"
@@ -48,3 +63,4 @@
       delegate_to: localhost
       become: false
       run_once: true
+      changed_when: false

@@ -123,44 +123,33 @@
           - containerd.io
         state: present
 
-    - name: Check if containerd configuration already exists
-      # Проверяем наличие конфига containerd, чтобы не перезаписывать его при повторных прогонах
-      ansible.builtin.stat:
-        path: /etc/containerd/config.toml
-      register: containerd_cfg_stat
-
     - name: Generate default containerd configuration
-      # Получаем дефолтный конфиг containerd только при первичном создании файла
+      # Получаем дефолтный конфиг containerd без пометки changed
       ansible.builtin.command:
         cmd: containerd config default
       register: containerd_default_cfg
       changed_when: false
-      when: not containerd_cfg_stat.stat.exists
 
-    - name: Write default containerd configuration if absent
-      # Записываем конфигурацию containerd в /etc/containerd/config.toml только если её ещё нет
+    - name: Render target containerd configuration in memory
+      # Включаем CRI (убирая "cri" из disabled_plugins) и переводим runc на SystemdCgroup = true
+      ansible.builtin.set_fact:
+        containerd_rendered_cfg: "{{ containerd_default_cfg.stdout | regex_replace('\"cri\"', '') | regex_replace('SystemdCgroup = false', 'SystemdCgroup = true') }}"
+
+    - name: Write containerd configuration idempotently
+      # Модуль copy сам сравнивает содержимое и делает changed только при реальном изменении файла
       ansible.builtin.copy:
         dest: /etc/containerd/config.toml
-        content: "{{ containerd_default_cfg.stdout }}"
+        content: "{{ containerd_rendered_cfg }}"
         owner: root
         group: root
         mode: "0644"
       register: containerd_cfg
-      when: not containerd_cfg_stat.stat.exists
-
-    - name: Enable SystemdCgroup in /etc/containerd/config.toml
-      # Переводим containerd на systemd cgroup драйвер, чтобы он совпадал с драйвером kubelet
-      ansible.builtin.replace:
-        path: /etc/containerd/config.toml
-        regexp: 'SystemdCgroup = false'
-        replace: 'SystemdCgroup = true'
-      register: systemd_cgroup_cfg
 
     - name: Ensure containerd and docker services are started and enabled
-      # Запускаем службы и добавляем в автозагрузку; перезапускаем только если конфиг менялся
+      # Перезапускаем containerd только если изменился /etc/containerd/config.toml
       ansible.builtin.service:
         name: "{{ item }}"
-        state: "{{ 'restarted' if ((containerd_cfg.changed | default(false)) or (systemd_cgroup_cfg.changed | default(false))) else 'started' }}"
+        state: "{{ 'restarted' if ((containerd_cfg.changed | default(false)) and item == 'containerd') else 'started' }}"
         enabled: true
       loop:
         - containerd

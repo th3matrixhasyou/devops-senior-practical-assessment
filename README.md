@@ -57,8 +57,7 @@ devops-senior-practical-assessment/
 Убедитесь, что на хосте установлены `virsh`, `qemu-img`, `cloud-localds`, `virt-install` и `curl` (на Fedora это пакеты `libvirt-client`, `qemu-img`, `cloud-image-utils`, `virt-install`, `curl`). При запуске `./create_vms.sh` скрипт предложит выбрать публичный ключ из `~/.ssh/*.pub` либо позволит передать путь через `SSH_PUB_KEY`:
 
 ```bash
-cd scripts
-./create_vms.sh
+./scripts/create_vms.sh
 virsh -c qemu:///system list --all
 ```
 
@@ -89,11 +88,16 @@ done
 
 ### 4. Развёртывание и проверка кластера Kubernetes через Ansible
 
-Обновите актуальные IP-адреса в `ansible/inventory.ini`, проверьте связность, синтаксис и запустите плейбук `ansible/infrastructure.yml`:
+Обновите IP-адреса виртуальных машин в `ansible/inventory.ini` (подставьте актуальные адреса из вывода `start_or_stop_vms.sh` или `virsh domifaddr`), затем проверьте доступность хостов, синтаксис и примените плейбук `ansible/infrastructure.yml`:
 
 ```bash
 ansible -i ansible/inventory.ini all -m ping
 ansible-playbook -i ansible/inventory.ini ansible/infrastructure.yml --syntax-check
+ansible-playbook -i ansible/inventory.ini ansible/infrastructure.yml
+```
+Для проверки идемпотентности запустите плейбук повторно, а затем по SSH на узле `k8s-master` проверьте состояние узлов и системных подов кластера (подставьте актуальный IP мастер-узла вместо `192.168.122.3`):
+
+```bash
 ansible-playbook -i ansible/inventory.ini ansible/infrastructure.yml
 ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
   "sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get nodes -o wide && sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get pods -A"

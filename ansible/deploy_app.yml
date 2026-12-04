@@ -5,6 +5,9 @@
   vars:
     # Фиксируем версию bare-metal манифеста ingress-nginx для воспроизводимости
     ingress_nginx_manifest_url: "https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.3/deploy/static/provider/baremetal/deploy.yaml"
+    ingress_nginx_rendered_manifest: "/tmp/ingress-nginx-deploy-filtered.yaml"
+    # Повторно накатывать манифест ingress-nginx при каждом запуске (false -> не трогать уже готовый контроллер)
+    reinstall_ingress_nginx: false
     # Каталог манифестов относительно корня репозитория (по умолчанию kubernetes, для диагностики можно передать kubernetes/broken)
     manifests_dir: "kubernetes"
     # Каталог на управляющем узле k8s-master, куда синхронизируются манифесты
@@ -17,7 +20,6 @@
     wait_for_rollout: true
 
   tasks:
-    # Создаём целевой каталог манифестов на управляющем узле k8s-master
     - name: Ensure remote manifests directory exists
       ansible.builtin.file:
         path: "{{ remote_manifests_dir }}"
@@ -26,23 +28,48 @@
         group: ubuntu
         mode: "0755"
 
-    # Синхронизируем выбранный локальный каталог манифестов на k8s-master (требует установленный rsync)
     - name: Synchronize Kubernetes manifests to master node
       ansible.posix.synchronize:
         src: "{{ playbook_dir }}/../{{ manifests_dir }}/"
         dest: "{{ remote_manifests_dir }}/"
         delete: true
 
-    # Устанавливаем Nginx Ingress Controller с явным путём до kubeconfig администратора
-    - name: Install Nginx Ingress Controller
+    - name: Check if Nginx Ingress Controller is already ready
       ansible.builtin.command:
-        cmd: "kubectl apply -f {{ ingress_nginx_manifest_url }}"
+        cmd: >
+          kubectl wait --namespace ingress-nginx
+          --for=condition=ready pod
+          --selector=app.kubernetes.io/component=controller
+          --timeout=5s
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
+      register: ingress_ready_check
+      changed_when: false
+      failed_when: false
+
+    - name: Download and filter out immutable Job resources from Nginx Ingress manifest
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -fsSL "{{ ingress_nginx_manifest_url }}" | python3 -c '
+        import sys, yaml
+        docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") != "Job"]
+        with open("{{ ingress_nginx_rendered_manifest }}", "w") as out:
+            yaml.safe_dump_all(docs, out, sort_keys=False)
+        '
+      args:
+        executable: /bin/bash
+      when: reinstall_ingress_nginx | bool or ingress_ready_check.rc != 0
+      changed_when: false
+
+    - name: Install Nginx Ingress Controller
+      ansible.builtin.command:
+        cmd: "kubectl apply -f {{ ingress_nginx_rendered_manifest }}"
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      when: reinstall_ingress_nginx | bool or ingress_ready_check.rc != 0
       register: ingress_install
       changed_when: "'created' in ingress_install.stdout or 'configured' in ingress_install.stdout"
 
-    # Ждём готовности пода контроллера Ingress перед применением правил маршрутизации
     - name: Wait for Nginx Ingress Controller pod to become ready
       ansible.builtin.command:
         cmd: >
@@ -54,13 +81,11 @@
         KUBECONFIG: "{{ kubeconfig_path }}"
       changed_when: false
 
-    # Проверяем наличие namespace.yaml в выбранном каталоге (в kubernetes/broken его нет)
     - name: Check if namespace.yaml exists in manifests directory
       ansible.builtin.stat:
         path: "{{ remote_manifests_dir }}/namespace.yaml"
       register: ns_manifest_stat
 
-    # Применяем Namespace приложения, если он присутствует в каталоге манифестов
     - name: Apply application Namespace manifest
       ansible.builtin.command:
         cmd: "kubectl apply -f {{ remote_manifests_dir }}/namespace.yaml"
@@ -70,7 +95,6 @@
       register: ns_apply
       changed_when: "'created' in ns_apply.stdout or 'configured' in ns_apply.stdout"
 
-    # Применяем Deployment, Service и Ingress из синхронизированного каталога
     - name: Apply Deployment, Service, and Ingress manifests
       ansible.builtin.command:
         cmd: >
@@ -83,7 +107,6 @@
       register: app_apply
       changed_when: "'created' in app_apply.stdout or 'configured' in app_apply.stdout"
 
-    # Проверяем завершение раскатки всех 3 реплик Deployment
     - name: Wait for Deployment rollout to complete
       ansible.builtin.command:
         cmd: "kubectl rollout status -n {{ app_namespace }} deployment/{{ app_deployment }} --timeout=120s"
