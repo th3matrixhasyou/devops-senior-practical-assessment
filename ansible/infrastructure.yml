@@ -123,15 +123,22 @@
           - containerd.io
         state: present
 
+    - name: Check if containerd configuration already exists
+      # Проверяем наличие конфига containerd, чтобы не перезаписывать его при повторных прогонах
+      ansible.builtin.stat:
+        path: /etc/containerd/config.toml
+      register: containerd_cfg_stat
+
     - name: Generate default containerd configuration
-      # Получаем дефолтный конфиг containerd для последующей настройки cgroup драйвера
+      # Получаем дефолтный конфиг containerd только при первичном создании файла
       ansible.builtin.command:
         cmd: containerd config default
       register: containerd_default_cfg
       changed_when: false
+      when: not containerd_cfg_stat.stat.exists
 
-    - name: Write containerd config with SystemdCgroup enabled
-      # Записываем конфигурацию containerd в /etc/containerd/config.toml
+    - name: Write default containerd configuration if absent
+      # Записываем конфигурацию containerd в /etc/containerd/config.toml только если её ещё нет
       ansible.builtin.copy:
         dest: /etc/containerd/config.toml
         content: "{{ containerd_default_cfg.stdout }}"
@@ -139,6 +146,7 @@
         group: root
         mode: "0644"
       register: containerd_cfg
+      when: not containerd_cfg_stat.stat.exists
 
     - name: Enable SystemdCgroup in /etc/containerd/config.toml
       # Переводим containerd на systemd cgroup драйвер, чтобы он совпадал с драйвером kubelet
@@ -149,10 +157,10 @@
       register: systemd_cgroup_cfg
 
     - name: Ensure containerd and docker services are started and enabled
-      # Запускаем службы и добавляем в автозагрузку; перезапускаем только если менялся конфиг containerd
+      # Запускаем службы и добавляем в автозагрузку; перезапускаем только если конфиг менялся
       ansible.builtin.service:
         name: "{{ item }}"
-        state: "{{ 'restarted' if (containerd_cfg.changed or systemd_cgroup_cfg.changed) else 'started' }}"
+        state: "{{ 'restarted' if ((containerd_cfg.changed | default(false)) or (systemd_cgroup_cfg.changed | default(false))) else 'started' }}"
         enabled: true
       loop:
         - containerd

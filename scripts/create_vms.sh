@@ -4,6 +4,10 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+INVENTORY_FILE="$REPO_ROOT/ansible/inventory.ini"
+
 # Подключение к системному libvirt и каталог для базового образа, дисков и seed-образов
 URI="qemu:///system"
 POOL="/var/lib/libvirt/images"
@@ -19,6 +23,27 @@ for cmd in virsh qemu-img cloud-localds virt-install curl; do
     exit 1
   }
 done
+
+# Обновляет ansible_host для указанного узла в ansible/inventory.ini, если IP не пуст
+update_inventory_ip() {
+  local host="$1"
+  local ip="$2"
+  [[ -z "$ip" ]] && return 0
+  [[ ! -f "$INVENTORY_FILE" ]] && {
+    echo "Предупреждение: файл инвентаря не найден: $INVENTORY_FILE" >&2
+    return 0
+  }
+
+  local tmp_inv
+  tmp_inv="$(mktemp)"
+  awk -v h="$host" -v new_ip="$ip" '
+    $1 == h && $2 ~ /^ansible_host=/ {
+      $2 = "ansible_host=" new_ip
+    }
+    { print }
+  ' "$INVENTORY_FILE" > "$tmp_inv"
+  mv "$tmp_inv" "$INVENTORY_FILE"
+}
 
 # Выбор публичного SSH-ключа:
 # 1) Если задана переменная окружения SSH_PUB_KEY — берём её без вопросов.
@@ -108,12 +133,37 @@ if [[ ! -f "$IMG" ]]; then
   sudo curl -fL "$IMG_URL" -o "$IMG"
 fi
 
-# Создаём временный каталог для файлов cloud-init и гарантируем его удаление при выходе
+# Создаём временный каталог для временных файлов и гарантируем его удаление при выходе
 tmp_seed="$(mktemp -d /tmp/k8s-seed.XXXXXX)"
 cleanup() {
   rm -rf "$tmp_seed"
 }
 trap cleanup EXIT
+
+# Проверяем наличие сети default в libvirt; при отсутствии определяем из стандартного XML
+if ! virsh -c "$URI" net-info default >/dev/null 2>&1; then
+  echo "Сеть 'default' не найдена в $URI — создаём..."
+  cat << 'NETEOF' > "$tmp_seed/default-net.xml"
+<network>
+  <name>default</name>
+  <forward mode='nat'/>
+  <bridge name='virbr0' stp='on' delay='0'/>
+  <ip address='192.168.122.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='192.168.122.2' end='192.168.122.254'/>
+    </dhcp>
+  </ip>
+</network>
+NETEOF
+  virsh -c "$URI" net-define "$tmp_seed/default-net.xml"
+fi
+
+# Запускаем сеть default и включаем автозапуск, если она ещё не активна
+if [[ "$(virsh -c "$URI" net-info default | awk '/Active:/ {print $2}')" != "yes" ]]; then
+  echo "Запускаем сеть 'default' в $URI..."
+  virsh -c "$URI" net-start default
+fi
+virsh -c "$URI" net-autostart default >/dev/null
 
 # Перебираем нужные ВМ в формате "имя_узла:vcpu:озу_в_МБ"
 for item in "k8s-master:2:3072" "k8s-worker1:2:2048" "k8s-worker2:2:2048"; do
@@ -127,7 +177,6 @@ for item in "k8s-master:2:3072" "k8s-worker1:2:2048" "k8s-worker2:2:2048"; do
   echo "Подготовка конфигурации cloud-init и диска для '$name' (${cpu} vCPU, ${ram} МБ RAM)..."
 
   # Формируем user-data: задаём hostname, пользователя ubuntu с sudo без пароля и SSH-ключ.
-  # Элемент списка ssh_authorized_keys должен иметь отступ относительно ключа словаря.
   cat << USER > "$tmp_seed/user-data"
 #cloud-config
 hostname: $name
@@ -168,7 +217,7 @@ USER
     --noautoconsole
 done
 
-# Ожидаем получения IPv4-адресов по DHCP и выводим сетевую информацию по каждому узлу
+# Ожидаем получения IPv4-адресов по DHCP, выводим их и обновляем ansible/inventory.ini
 echo "Ожидание выдачи IPv4-адресов по DHCP..."
 for name in k8s-master k8s-worker1 k8s-worker2; do
   ip=""
@@ -183,7 +232,10 @@ for name in k8s-master k8s-worker1 k8s-worker2; do
   echo "=== $name ==="
   if [[ -n "$ip" ]]; then
     echo "IPv4: $ip"
+    update_inventory_ip "$name" "$ip"
   else
     echo "IPv4 пока не получен (проверьте вручную: virsh -c $URI domifaddr $name)"
   fi
 done
+
+echo "Обновлён инвентарь: $INVENTORY_FILE"

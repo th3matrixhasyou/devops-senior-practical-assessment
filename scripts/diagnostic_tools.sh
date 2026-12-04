@@ -2,9 +2,35 @@
 # Завершать выполнение при любой ошибке, обращении к неустановленным переменным или ошибке в конвейере (pipe)
 set -euo pipefail
 
-# IP управляющего узла Kubernetes (k8s-master) и рабочего узла (k8s-worker1) для проверок
-MASTER_IP="${MASTER_IP:-192.168.122.3}"
-WORKER_IP="${WORKER_IP:-192.168.122.217}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+INVENTORY_FILE="${INVENTORY_FILE:-$REPO_ROOT/ansible/inventory.ini}"
+
+get_inventory_ip() {
+  local host="$1"
+  [[ -f "$INVENTORY_FILE" ]] || return 1
+  awk -v h="$host" '
+    $1 == h {
+      for (i = 2; i <= NF; i++) {
+        if ($i ~ /^ansible_host=/) {
+          sub(/^ansible_host=/, "", $i)
+          print $i
+          exit
+        }
+      }
+    }
+  ' "$INVENTORY_FILE"
+}
+
+# IP управляющего узла Kubernetes (k8s-master) и рабочего узла (k8s-worker1) из инвентаря (или из окружения)
+MASTER_IP="${MASTER_IP:-$(get_inventory_ip k8s-master || true)}"
+WORKER_IP="${WORKER_IP:-$(get_inventory_ip k8s-worker1 || true)}"
+
+if [[ -z "${MASTER_IP:-}" || -z "${WORKER_IP:-}" ]]; then
+  echo "Ошибка: не удалось определить MASTER_IP или WORKER_IP из '$INVENTORY_FILE' (MASTER_IP='${MASTER_IP:-}', WORKER_IP='${WORKER_IP:-}')." >&2
+  exit 1
+fi
+
 # Параметры SSH-подключения к узлу управления кластером
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
 SSH_USER="${SSH_USER:-ubuntu}"

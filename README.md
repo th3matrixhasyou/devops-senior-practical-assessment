@@ -87,7 +87,7 @@ done
 
 ### 4. Развёртывание и проверка кластера Kubernetes через Ansible
 
-Зафиксируйте актуальные IP-адреса в `ansible/inventory.ini`, проверьте связность, синтаксис и запустите плейбук `ansible/infrastructure.yml`:
+Скрипт добавит/перезапишет актуальные IP-адреса в `ansible/inventory.ini`, проверьте связность, синтаксис и запустите плейбук `ansible/infrastructure.yml`:
 
 ```bash
 ansible -i ansible/inventory.ini all -m ping
@@ -108,12 +108,6 @@ sudo systemctl enable --now docker
 ./docker/build_and_push.sh v1.0.0
 docker image inspect --format='{{.Config.User}}' my-app:v1.0.0
 docker images my-app:v1.0.0
-```
-
-Для публикации в реестр при заданном `REGISTRY`:
-
-```bash
-REGISTRY=[your-registry.example.com/namespace](https://your-registry.example.com/namespace) ./docker/build_and_push.sh v1.0.0 --push
 ```
 
 *Проверка:* скрипт собирает образ `my-app:v1.0.0`, запускает временный контейнер, проверяет ответ HTTP 200 на `/` и `/health`, удаляет временный контейнер после завершения, а `docker image inspect` выводит `appuser`.
@@ -143,8 +137,8 @@ ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
 HTTP_NODEPORT=$(ssh -i ~/.ssh/id_ed25519 ubuntu@192.168.122.3 \
   "sudo -n KUBECONFIG=/etc/kubernetes/admin.conf kubectl get svc -n ingress-nginx ingress-nginx-controller -o jsonpath='{.spec.ports[?(@.name==\"http\")].nodePort}'")
 echo "HTTP NodePort: $HTTP_NODEPORT"
-curl -i -H "Host: app.demo.local" "[http://192.168.122.217](http://192.168.122.217):${HTTP_NODEPORT}/"
-curl -i -H "Host: app.demo.local" "[http://192.168.122.217](http://192.168.122.217):${HTTP_NODEPORT}/health"
+curl -i -H "Host: app.demo.local" "http://192.168.122.217:${HTTP_NODEPORT}/"
+curl -i -H "Host: app.demo.local" "http://192.168.122.217:${HTTP_NODEPORT}/health"
 ```
 
 *Проверка:* все 3 пода `my-app` и под `ingress-nginx-controller` находятся в статусе `Running` (`1/1`), а оба запроса через `curl` возвращают `HTTP/1.1 200 OK` с JSON-ответами `/` и `/health`.
@@ -189,16 +183,19 @@ docker run -d --rm --name "$CONTAINER_NAME" -p 127.0.0.1:15000:5000 python-sort-
 trap "docker rm -f $CONTAINER_NAME 2>/dev/null || true" EXIT
 sleep 1
 
-curl -s -w "\nHTTP %{http_code}\n" -X POST "[http://127.0.0.1:15000/sort](http://127.0.0.1:15000/sort)" \
+curl -sS -w "\nHTTP %{http_code}\n" -X POST "http://127.0.0.1:15000/sort" \
   -H "Content-Type: application/json" \
   -H "X-Forwarded-For: 192.0.2.10" \
   -d '{"numbers": [10, -3, 7, 1, 7]}'
 
-curl -s -w "\nHTTP %{http_code}\n" -H "X-Forwarded-For: 192.0.2.11" "[http://127.0.0.1:15000/status](http://127.0.0.1:15000/status)"
+curl -sS -w "\nHTTP %{http_code}\n" \
+  -H "X-Forwarded-For: 192.0.2.11" \
+  "http://127.0.0.1:15000/status"
 
-curl -s -w "\nHTTP %{http_code}\n" -X POST "[http://127.0.0.1:15000/sort](http://127.0.0.1:15000/sort)" \
+curl -sS -w "\nHTTP %{http_code}\n" -X POST "http://127.0.0.1:15000/sort" \
   -H "Content-Type: application/json" \
   -d '{"numbers": []}'
 ```
 
 *Проверка:* `py_compile` выводит `Syntax OK`, `docker image inspect` выводит `1000:1000`, `POST /sort` с массивом чисел возвращает `HTTP 200` и отсортированный через `quicksort` список, `GET /status` возвращает `HTTP 200` с количеством и списком уникальных IP за последний час, а некорректный ввод возвращает `HTTP 400`.
+
