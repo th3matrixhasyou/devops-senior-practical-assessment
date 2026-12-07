@@ -1,6 +1,6 @@
 # DevOps Senior Practical Assessment
 
-Репозиторий для выполнения практического задания по автоматизации инфраструктуры, контейнеризации и развёртыванию приложения в Kubernetes. На текущем этапе подняты три виртуальные машины на базе KVM/QEMU и libvirt, проверен доступ по SSH и sudo, через Ansible развёрнут Kubernetes-кластер из трёх узлов (`k8s-master`, `k8s-worker1`, `k8s-worker2`, версия `v1.30.14`, `containerd://2.4.2`), собраны и проверены Docker-образы (`my-app:v1.0.0` и `python-sort-status:v1.0.0`), настроен воспроизводимый деплой через Ansible с Nginx Ingress Controller (`app.demo.local` и `sort-status.local`), подготовлены скрипт диагностики `scripts/diagnostic_tools.sh` и сценарий поиска неисправностей в `kubernetes/broken/`, а также реализован и проверен Python-сервис в `src/python-app/` с эндпоинтами `POST /sort` (quicksort) и `GET /status` (уникальные IP за последний час).
+Репозиторий для выполнения практического задания по автоматизации инфраструктуры, контейнеризации и развёртыванию приложения в Kubernetes. Подняты три виртуальные машины на базе KVM/QEMU и libvirt, проверен доступ по SSH и sudo, через Ansible развёрнут Kubernetes-кластер из трёх узлов (`k8s-master`, `k8s-worker1`, `k8s-worker2`, версия `v1.30.14`, `containerd://2.4.2`), собраны и проверены Docker-образы (`my-app:v1.0.0` и `python-sort-status:v1.0.0`), настроен воспроизводимый деплой через Ansible с Nginx Ingress Controller (`app.demo.local` и `sort-status.local`), подготовлены скрипт диагностики `scripts/diagnostic_tools.sh` и сценарий поиска неисправностей в `kubernetes/broken/`, а также реализован и проверен Python-сервис в `src/python-app/` с эндпоинтами `POST /sort` (quicksort) и `GET /status` (уникальные IP за последний час).
 
 Описание архитектуры, дополнительные сценарии запуска и разбор ключевых решений подробно изложены в [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -95,7 +95,7 @@ ansible -i ansible/inventory.ini all -m ping
 ansible-playbook -i ansible/inventory.ini ansible/infrastructure.yml --syntax-check
 ansible-playbook -i ansible/inventory.ini ansible/infrastructure.yml
 ```
-Для проверки идемпотентности запустите плейбук повторно, а затем по SSH на узле `k8s-master` проверьте состояние узлов и системных подов кластера (подставьте актуальный IP мастер-узла вместо `192.168.122.3`):
+Проверка идемпотентности: запускаем плейбук повторно, а затем по SSH на узле `k8s-master` проверяем состояние узлов и системных подов кластера (берем актуальный IP мастер-узла вместо `192.168.122.3`):
 
 ```bash
 ansible-playbook -i ansible/inventory.ini ansible/infrastructure.yml
@@ -171,7 +171,7 @@ ansible-playbook -i ansible/inventory.ini ansible/deploy_app.yml \
 
 ### 9. Сборка и проверка Python-сервиса (`POST /sort` и `GET /status`)
 
-Для локальной проверки кода в `src/python-app/` используется изолированное окружение `.venv` (исключено через `.gitignore`), а для контейнера — образ `python-sort-status:v1.0.0` на базе `python:3.12-slim` и Gunicorn от `1000:1000`:
+Для локальной проверки кода в `src/python-app/` используется изолированное окружение `.venv`, а для контейнера — образ `python-sort-status:v1.0.0` на базе `python:3.12-slim` и Gunicorn от `1000:1000`:
 
 ```bash
 # Локальная проверка синтаксиса через .venv
