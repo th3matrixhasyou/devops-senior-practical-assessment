@@ -1,0 +1,128 @@
+---
+# Плейбук доставки локальных Docker-образов с хоста управления (thematrix)
+# в containerd (namespace k8s.io) на рабочие узлы Kubernetes
+- name: Distribute local Docker images to Kubernetes worker nodes
+  hosts: workers
+  become: true
+  vars:
+    # Список образов по умолчанию для автоматической доставки без ручных флагов
+    app_images:
+      - "my-app:v1.0.0"
+      - "python-sort-status:v1.0.0"
+    # Необязательный одиночный образ для точечного запуска через -e app_image=...
+    app_image: ""
+    # Соответствие имени образа локальному каталогу с Dockerfile для автосборки при отсутствии образа
+    image_build_contexts:
+      "python-sort-status:v1.0.0": "{{ playbook_dir }}/../src/python-app"
+
+  tasks:
+    # Формируем итоговый список образов: либо переданный через -e app_image, либо весь app_images
+    - name: Build effective list of images to distribute
+      ansible.builtin.set_fact:
+        effective_images: "{{ [app_image] if (app_image | length > 0) else app_images }}"
+
+    # Проверяем наличие каждого образа в containerd (k8s.io) на текущем воркере
+    - name: Check if image already exists in containerd k8s.io namespace
+      ansible.builtin.shell: |
+        set -euo pipefail
+        img="{{ item }}"
+        ctr -n k8s.io images ls -q | grep -Eq "^(docker\.io/library/|localhost/)?${img//./\\.}$"
+      args:
+        executable: /bin/bash
+      loop: "{{ effective_images }}"
+      register: ctr_image_checks
+      changed_when: false
+      failed_when: false
+
+    # Собираем уникальный список образов, которых нет хотя бы на одном воркере
+    - name: Collect images missing on any worker node
+      ansible.builtin.set_fact:
+        missing_images: >-
+          {{
+            ansible_play_hosts
+            | map('extract', hostvars, 'ctr_image_checks')
+            | map(attribute='results')
+            | flatten
+            | selectattr('rc', 'ne', 0)
+            | map(attribute='item')
+            | unique
+            | list
+          }}
+
+    # Проверяем наличие недостающего образа локально в Docker на хосте управления
+    - name: Check if missing image exists locally in Docker on control host
+      ansible.builtin.command:
+        cmd: "docker image inspect {{ item }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      loop: "{{ missing_images }}"
+      register: local_docker_checks
+      changed_when: false
+      failed_when: false
+      when: missing_images | length > 0
+
+    # Собираем образ локально только если его нет в Docker и задан контекст сборки
+    - name: Build missing Docker image on control host when build context exists
+      ansible.builtin.command:
+        cmd: "docker build -t {{ item.item }} {{ image_build_contexts[item.item] }}"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      loop: "{{ local_docker_checks.results | default([]) }}"
+      when:
+        - missing_images | length > 0
+        - item.rc | default(1) != 0
+        - item.item is defined
+        - item.item in image_build_contexts
+      register: built_docker_images
+
+    # Выгружаем образ в tar только если его не хватает хотя бы на одном воркере
+    - name: Export missing Docker images to tar archives on control host
+      ansible.builtin.command: >
+        docker save {{ item }}
+        -o /tmp/{{ item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar
+      delegate_to: localhost
+      become: false
+      run_once: true
+      loop: "{{ missing_images }}"
+      when: missing_images | length > 0
+
+    # Копируем tar-архив только на тот воркер, где данного образа ещё нет
+    - name: Copy image archive to worker node
+      ansible.builtin.copy:
+        src: "/tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
+        dest: "/tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
+        mode: "0644"
+      loop: "{{ ctr_image_checks.results }}"
+      when: item.rc != 0
+
+    # Импортируем образ в containerd (k8s.io) только там, где его ещё нет
+    - name: Import image into containerd k8s.io namespace
+      ansible.builtin.command:
+        cmd: "ctr -n k8s.io images import /tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
+      loop: "{{ ctr_image_checks.results }}"
+      when: item.rc != 0
+      register: ctr_imports
+      changed_when: ctr_imports.rc == 0
+
+    # Удаляем временный архив на воркере после импорта
+    - name: Remove temporary image archive on worker node
+      ansible.builtin.file:
+        path: "/tmp/{{ item.item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
+        state: absent
+      loop: "{{ ctr_image_checks.results }}"
+      changed_when: false
+      when: item.rc != 0
+
+    # Удаляем временный архив на хосте управления после доставки
+    - name: Remove temporary image archive on control host
+      ansible.builtin.file:
+        path: "/tmp/{{ item | regex_replace('[^a-zA-Z0-9._-]', '-') }}.tar"
+        state: absent
+      delegate_to: localhost
+      become: false
+      run_once: true
+      loop: "{{ missing_images }}"
+      changed_when: false
+      when: missing_images | length > 0

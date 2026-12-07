@@ -1,0 +1,17 @@
+# Внутренний ClusterIP Service, пробрасывающий порт 80 на контейнерный порт 5000 (именованный http)
+apiVersion: v1
+kind: Service
+metadata:
+  name: python-sort-status
+  namespace: python-app
+  labels:
+    app: python-sort-status
+spec:
+  type: ClusterIP
+  selector:
+    app: python-sort-status
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
